@@ -1,0 +1,6 @@
+# fetched & built by install.sh (upstream ws-scrcpy + our patches)
+/ws-scrcpy/
+# runtime
+/logs/
+/state/
+.DS_Store

@@ -1,0 +1,389 @@
+diff --git a/src/app/googDevice/client/StreamClientScrcpy.ts b/src/app/googDevice/client/StreamClientScrcpy.ts
+index ba13d4b..eea9733 100644
+--- a/src/app/googDevice/client/StreamClientScrcpy.ts
++++ b/src/app/googDevice/client/StreamClientScrcpy.ts
+@@ -184,8 +184,48 @@ export class StreamClientScrcpy
+             this.player.play();
+         }
+         if (this.player.getState() === STATE.PLAYING) {
+-            this.player.pushFrame(new Uint8Array(data));
++            const frame = new Uint8Array(data);
++            if (!this.gotKeyframe && StreamClientScrcpy.hasIdr(frame)) {
++                this.gotKeyframe = true;
++            }
++            this.player.pushFrame(frame);
++        }
++    };
++
++    // selfhost-android: when joining an encoder that is already running (e.g. after ws-scrcpy restarted)
++    // the device may send only SPS/PPS and no keyframe until the screen changes -> black page.
++    // If no IDR arrives shortly after start, nudge the requested size to force an encoder restart.
++    private gotKeyframe = false;
++
++    private static hasIdr(b: Uint8Array): boolean {
++        for (let i = 0; i + 3 < b.length && i < 4096; i++) {
++            if (b[i] === 0 && b[i + 1] === 0 && b[i + 2] === 1 && (b[i + 3] & 0x1f) === 5) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    private ensureKeyframe = (attempt = 0): void => {
++        if (attempt > 5 || !this.player) {
++            return;
+         }
++        // done once real content is on screen (for players that don't count frames: once an IDR arrived).
++        // A client joining a running encoder can get a single all-black keyframe, so "drawn" isn't enough.
++        const drawn = this.player.getDrawnFrames();
++        if ((drawn > 0 && !this.player.looksBlank()) || (drawn < 0 && this.gotKeyframe)) {
++            return;
++        }
++        const current = this.player.getVideoSettings();
++        const b = current.bounds;
++        if (b && b.width > 32) {
++            console.log(TAG, `screen still blank, forcing encoder restart (attempt ${attempt})`);
++            this.sendNewVideoSetting(
++                StreamClientScrcpy.createVideoSettingsWithBounds(current, new Size(b.width - 16, b.height)),
++            );
++            setTimeout(() => this.sendNewVideoSetting(current), 1000);
++        }
++        setTimeout(() => this.ensureKeyframe(attempt + 1), 3000);
+     };
+ 
+     public onClientsStats = (stats: ClientsStats): void => {
+@@ -262,6 +302,10 @@ export class StreamClientScrcpy
+         this.streamReceiver.off('clientsStats', this.onClientsStats);
+         this.streamReceiver.off('displayInfo', this.onDisplayInfo);
+         this.streamReceiver.off('disconnected', this.onDisconnected);
++        if (new URLSearchParams(location.search).has('phone')) {
++            // selfhost-android: auto-reconnect on the phone page (adb reconnects, MuMu restarts, ws-scrcpy restarts)
++            setTimeout(() => location.reload(), 5000);
++        }
+ 
+         this.filePushHandler?.release();
+         this.filePushHandler = undefined;
+@@ -340,6 +384,19 @@ export class StreamClientScrcpy
+         player.setParent(video);
+         player.pause();
+ 
++        if (StreamClientScrcpy.isMobileMode()) {
++            // selfhost-android: full-screen phone layout, toolbox behind a floating toggle
++            document.documentElement.classList.add('mobile-mode');
++            const toggle = document.createElement('button');
++            toggle.className = 'mobile-panel-toggle';
++            toggle.setAttribute('aria-label', 'Toggle controls');
++            toggle.textContent = '\u2630';
++            toggle.addEventListener('click', () => {
++                document.documentElement.classList.toggle('mobile-panel-open');
++            });
++            deviceView.appendChild(toggle);
++            setTimeout(() => this.ensureKeyframe(), 2000);
++        }
+         document.body.appendChild(deviceView);
+         if (fitToScreen) {
+             const newBounds = this.getMaxSize();
+@@ -379,7 +436,8 @@ export class StreamClientScrcpy
+ 
+     private applyFitToScreenBounds = (): void => {
+         this.resizeTimeoutId = undefined;
+-        if (!this.player || !this.player.getFitToScreenStatus()) {
++        const mobile = document.documentElement.classList.contains('mobile-mode'); // selfhost-android
++        if (!this.player || (!mobile && !this.player.getFitToScreenStatus())) {
+             return;
+         }
+         const newBounds = this.getMaxSize();
+@@ -428,11 +486,30 @@ export class StreamClientScrcpy
+         return this.clientsCount;
+     }
+ 
++    public static isMobileMode(): boolean {
++        if (new URLSearchParams(location.search).has('phone')) {
++            return true;
++        }
++        const q = new URLSearchParams(location.hash.replace(/^#!/, ''));
++        const m = q.get('mobile');
++        if (m !== null) {
++            return m === '1' || m === 'true';
++        }
++        return !!window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
++    }
++
+     public getMaxSize(): Size | undefined {
+         if (!this.controlButtons) {
+             return;
+         }
+         const body = document.body;
++        if (document.documentElement.classList.contains('mobile-mode')) {
++            // selfhost-android: use the whole viewport, in device pixels, so the stream stays sharp on retina
++            const dpr = Math.min(window.devicePixelRatio || 1, 2);
++            const w = Math.round(body.clientWidth * dpr) & ~15;
++            const h = Math.round(body.clientHeight * dpr) & ~15;
++            return new Size(w, h);
++        }
+         const width = (body.clientWidth - this.controlButtons.clientWidth) & ~15;
+         const height = body.clientHeight & ~15;
+         return new Size(width, height);
+diff --git a/src/app/index.ts b/src/app/index.ts
+index cbc7a28..223ac09 100644
+--- a/src/app/index.ts
++++ b/src/app/index.ts
+@@ -4,6 +4,40 @@ import { HostTracker } from './client/HostTracker';
+ import { Tool } from './client/Tool';
+ 
+ window.onload = async function (): Promise<void> {
++    // selfhost-android: `/?phone[&udid=...]` -> full-screen mobile stream, started in place so the URL
++    // (and any home-screen bookmark) stays `/?phone`. The current adb serial is published by the watchdog
++    // in `selfhost-device.json`, because MuMu's adb port can change after a restart.
++    let phoneQuery: URLSearchParams | undefined;
++    {
++        const search = new URLSearchParams(location.search);
++        if (search.has('phone') && !location.hash.replace(/^#!/, '')) {
++            let udid = search.get('udid') || '';
++            if (!udid) {
++                try {
++                    const r = await fetch('selfhost-device.json', { cache: 'no-store' });
++                    udid = (await r.json()).udid || '';
++                } catch (e) {
++                    console.error('selfhost-device.json', e);
++                }
++            }
++            udid = udid || '127.0.0.1:16384';
++            const ws = new URL(location.origin + location.pathname);
++            ws.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
++            ws.searchParams.set('action', 'proxy-adb');
++            ws.searchParams.set('remote', 'tcp:8886');
++            ws.searchParams.set('udid', udid);
++            const player = search.get('player') || ('VideoDecoder' in window ? 'webcodecs' : 'broadway');
++            phoneQuery = new URLSearchParams({
++                action: 'stream',
++                udid,
++                player,
++                ws: ws.toString(),
++                fitToScreen: 'true',
++                mobile: '1',
++            });
++        }
++    }
++
+     const hash = location.hash.replace(/^#!/, '');
+     const parsedQuery = new URLSearchParams(hash);
+     const action = parsedQuery.get('action');
+@@ -28,6 +62,11 @@ window.onload = async function (): Promise<void> {
+     StreamClientScrcpy.registerPlayer(WebCodecsPlayer);
+     /// #endif
+ 
++    if (phoneQuery) {
++        StreamClientScrcpy.start(phoneQuery);
++        return;
++    }
++
+     if (action === StreamClientScrcpy.ACTION && typeof parsedQuery.get('udid') === 'string') {
+         StreamClientScrcpy.start(parsedQuery);
+         return;
+diff --git a/src/app/player/BasePlayer.ts b/src/app/player/BasePlayer.ts
+index db6f8b0..71bc265 100644
+--- a/src/app/player/BasePlayer.ts
++++ b/src/app/player/BasePlayer.ts
+@@ -343,6 +343,16 @@ export abstract class BasePlayer extends TypedEmitter<PlayerEvents> {
+         return this.touchableCanvas;
+     }
+ 
++    // selfhost-android: frames actually drawn on screen; -1 = player doesn't track it
++    public getDrawnFrames(): number {
++        return -1;
++    }
++
++    // selfhost-android: true if what is on screen is (sampled) pure black
++    public looksBlank(): boolean {
++        return false;
++    }
++
+     public getParent(): HTMLElement | undefined{
+         return this.parentElement;
+     }
+diff --git a/src/app/player/WebCodecsPlayer.ts b/src/app/player/WebCodecsPlayer.ts
+index 6e942cf..632e7c8 100644
+--- a/src/app/player/WebCodecsPlayer.ts
++++ b/src/app/player/WebCodecsPlayer.ts
+@@ -73,6 +73,27 @@ export class WebCodecsPlayer extends BaseCanvasBasedPlayer {
+     private buffer: ArrayBuffer | undefined;
+     private hadIDR = false;
+     private bufferedSPS = false;
++    private drawnFrames = 0;
++    private lastDrawAt = 0;
++    private drawSafetyTimer?: ReturnType<typeof setInterval>;
++
++    public getDrawnFrames(): number {
++        return this.drawnFrames;
++    }
++
++    public looksBlank(): boolean {
++        const { width, height } = this.tag;
++        if (!width || !height) {
++            return true;
++        }
++        const d = this.context.getImageData(0, 0, width, height).data;
++        for (let i = 0; i < d.length; i += 4 * 211) {
++            if (d[i] + d[i + 1] + d[i + 2] > 24) {
++                return false;
++            }
++        }
++        return true;
++    }
+     private bufferedPPS = false;
+ 
+     constructor(udid: string, displayInfo?: DisplayInfo, name = WebCodecsPlayer.playerFullName) {
+@@ -83,6 +104,13 @@ export class WebCodecsPlayer extends BaseCanvasBasedPlayer {
+         }
+         this.context = context;
+         this.decoder = this.createDecoder();
++        // selfhost-android: safety net for the requestAnimationFrame draw chain, which was seen stalling with
++        // decoded frames left in the queue (black screen while the Android screen is static).
++        this.drawSafetyTimer = setInterval(() => {
++            if (this.decodedFrames.length && performance.now() - this.lastDrawAt > 400) {
++                this.drawDecoded();
++            }
++        }, 500);
+     }
+ 
+     private createDecoder(): VideoDecoder {
+@@ -179,13 +207,15 @@ export class WebCodecsPlayer extends BaseCanvasBasedPlayer {
+     }
+ 
+     protected drawDecoded = (): void => {
+-        if (this.receivedFirstFrame) {
+-            const data = this.decodedFrames.shift();
+-            if (data) {
+-                const frame: VideoFrame = data.frame;
+-                this.context.drawImage(frame, 0, 0);
+-                frame.close();
+-            }
++        // selfhost-android: don't gate on receivedFirstFrame. It is reset by setScreenInfo()/setVideoSettings()
++        // right after the first keyframe, so on a static Android screen the decoded frame was never drawn (black).
++        const data = this.decodedFrames.shift();
++        if (data) {
++            const frame: VideoFrame = data.frame;
++            this.context.drawImage(frame, 0, 0);
++            frame.close();
++            this.drawnFrames++;
++            this.lastDrawAt = performance.now();
+         }
+         if (this.decodedFrames.length) {
+             this.animationFrameId = requestAnimationFrame(this.drawDecoded);
+@@ -216,6 +246,10 @@ export class WebCodecsPlayer extends BaseCanvasBasedPlayer {
+ 
+     public stop(): void {
+         super.stop();
++        if (this.drawSafetyTimer) {
++            clearInterval(this.drawSafetyTimer);
++            this.drawSafetyTimer = undefined;
++        }
+         if (this.decoder.state === 'configured') {
+             this.decoder.close();
+         }
+diff --git a/src/public/index.html b/src/public/index.html
+index 394398c..d37667a 100644
+--- a/src/public/index.html
++++ b/src/public/index.html
+@@ -2,7 +2,12 @@
+ <html lang="en">
+ <head>
+     <meta charset="UTF-8">
+-    <meta content='width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no' name='viewport' />
++    <meta content='width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover' name='viewport' />
++    <meta name="apple-mobile-web-app-capable" content="yes">
++    <meta name="mobile-web-app-capable" content="yes">
++    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
++    <meta name="apple-mobile-web-app-title" content="Android">
++    <meta name="theme-color" content="#000000">
+     <title>WS scrcpy</title>
+ </head>
+ <body>
+diff --git a/src/style/app.css b/src/style/app.css
+index f9808b0..4f6b30f 100644
+--- a/src/style/app.css
++++ b/src/style/app.css
+@@ -191,3 +191,82 @@ body.stream {
+ .control-wrapper > input[type=checkbox]:checked + label > svg {
+     fill: var(--svg-checkbox-bg-color);
+ }
++
++/* ---- selfhost-android: mobile (iPhone) full-screen mode ---- */
++html.mobile-mode,
++html.mobile-mode body {
++    margin: 0;
++    padding: 0;
++    width: 100%;
++    height: 100%;
++    height: 100dvh;
++    overflow: hidden;
++    background: #000;
++    overscroll-behavior: none;
++    touch-action: none;
++    -webkit-user-select: none;
++    user-select: none;
++    -webkit-touch-callout: none;
++    -webkit-tap-highlight-color: transparent;
++}
++html.mobile-mode .device-view {
++    position: fixed;
++    inset: 0;
++    width: 100vw;
++    height: 100dvh;
++    display: block;
++}
++html.mobile-mode .video {
++    position: absolute;
++    inset: 0;
++    width: 100%;
++    height: 100%;
++    background: #000;
++}
++html.mobile-mode .video-layer,
++html.mobile-mode .touch-layer {
++    touch-action: none;
++}
++html.mobile-mode .control-buttons-list {
++    position: fixed;
++    top: 0;
++    right: 0;
++    bottom: 0;
++    padding-top: calc(env(safe-area-inset-top) + 48px);
++    padding-right: env(safe-area-inset-right);
++    padding-bottom: env(safe-area-inset-bottom);
++    transform: translateX(110%);
++    transition: transform 0.2s ease;
++    z-index: 20;
++}
++html.mobile-mode.mobile-panel-open .control-buttons-list {
++    transform: none;
++}
++html.mobile-mode .mobile-panel-toggle {
++    position: fixed;
++    z-index: 30;
++    top: calc(env(safe-area-inset-top) + 6px);
++    right: calc(env(safe-area-inset-right) + 6px);
++    width: 34px;
++    height: 34px;
++    padding: 0;
++    border: none;
++    border-radius: 17px;
++    background: rgba(0, 0, 0, 0.35);
++    color: #fff;
++    font-size: 18px;
++    line-height: 34px;
++    opacity: 0.55;
++}
++html.mobile-mode.mobile-panel-open .mobile-panel-toggle {
++    opacity: 1;
++}
++html.mobile-mode .more-box {
++    position: fixed;
++    z-index: 25;
++    max-height: 100dvh;
++    overflow: auto;
++    touch-action: auto;
++    -webkit-user-select: text;
++    user-select: text;
++}

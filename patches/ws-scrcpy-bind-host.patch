@@ -1,0 +1,57 @@
+diff --git a/build.config.override.json b/build.config.override.json
+index 0967ef4..292b5fa 100644
+--- a/build.config.override.json
++++ b/build.config.override.json
+@@ -1 +1 @@
+-{}
++{ "SCRCPY_LISTENS_ON_ALL_INTERFACES": false, "INCLUDE_APPL": false }
+diff --git a/src/server/Config.ts b/src/server/Config.ts
+index 37d962f..086f235 100644
+--- a/src/server/Config.ts
++++ b/src/server/Config.ts
+@@ -69,6 +69,9 @@ export class Config {
+             port,
+             redirectToSecure,
+         };
++        if (typeof config.host === 'string' && config.host) {
++            serverItem.host = config.host;
++        }
+         if (typeof options !== 'undefined') {
+             serverItem.options = options;
+         }
+diff --git a/src/server/services/HttpServer.ts b/src/server/services/HttpServer.ts
+index f941dfc..aaafb2e 100644
+--- a/src/server/services/HttpServer.ts
++++ b/src/server/services/HttpServer.ts
+@@ -127,9 +127,17 @@ export class HttpServer extends TypedEmitter<HttpServerEvents> implements Servic
+                 server = http.createServer(options, currentApp);
+             }
+             this.servers.push({ server, port });
+-            server.listen(port, () => {
++            const onListen = () => {
+                 Utils.printListeningMsg(proto, port, PATHNAME);
+-            });
++            };
++            if (serverItem.host) {
++                server.listen(port, serverItem.host, () => {
++                    console.log(`Bound to ${serverItem.host}:${port} only`);
++                    onListen();
++                });
++            } else {
++                server.listen(port, onListen);
++            }
+         });
+         this.started = true;
+         this.emit('started', true);
+diff --git a/src/types/Configuration.d.ts b/src/types/Configuration.d.ts
+index 6a9e7d1..4167d46 100644
+--- a/src/types/Configuration.d.ts
++++ b/src/types/Configuration.d.ts
+@@ -28,6 +28,7 @@ export type ExtendedServerOption = https.ServerOptions & {
+ export interface ServerItem {
+     secure: boolean;
+     port: number;
++    host?: string; // selfhost-android: bind address (default: all interfaces)
+     options?: ExtendedServerOption;
+     redirectToSecure?:
+         | {

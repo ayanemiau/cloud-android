@@ -1,0 +1,8 @@
+# ws-scrcpy runtime config (selfhost-android)
+# Listen on loopback ONLY. Remote access goes through `tailscale serve` (HTTPS on the tailnet).
+runGoogTracker: true
+runApplTracker: false
+server:
+  - secure: false
+    port: 8000
+    host: 127.0.0.1
