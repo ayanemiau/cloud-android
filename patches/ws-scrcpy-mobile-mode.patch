@@ -1,8 +1,77 @@
+diff --git a/src/app/client/StreamReceiver.ts b/src/app/client/StreamReceiver.ts
+index 0705543..b92f7af 100644
+--- a/src/app/client/StreamReceiver.ts
++++ b/src/app/client/StreamReceiver.ts
+@@ -30,8 +30,15 @@ interface StreamReceiverEvents {
+     encoders: string[];
+     connected: void;
+     disconnected: CloseEvent;
++    selfhostStats: SelfhostStats;
+ }
+ 
++// selfhost-android: periodic network feedback from the server (see WebsocketProxy.enableStats)
++export type SelfhostStats = {
++    t: number; // server time when sent (ms)
++    b: number; // bytes still queued on the server
++};
++
+ const TAG = '[StreamReceiver]';
+ 
+ export class StreamReceiver<P extends ParamsStream> extends ManagerClient<ParamsStream, StreamReceiverEvents> {
+@@ -146,6 +153,12 @@ export class StreamReceiver<P extends ParamsStream> extends ManagerClient<Params
+             }
+ 
+             this.emit('video', new Uint8Array(event.data));
++        } else if (typeof event.data === 'string' && event.data.startsWith('{"selfhostStats"')) {
++            try {
++                this.emit('selfhostStats', JSON.parse(event.data));
++            } catch (e) {
++                // ignore malformed stats
++            }
+         }
+     }
+ 
 diff --git a/src/app/googDevice/client/StreamClientScrcpy.ts b/src/app/googDevice/client/StreamClientScrcpy.ts
-index ba13d4b..eea9733 100644
+index ba13d4b..81c2143 100644
 --- a/src/app/googDevice/client/StreamClientScrcpy.ts
 +++ b/src/app/googDevice/client/StreamClientScrcpy.ts
-@@ -184,8 +184,48 @@ export class StreamClientScrcpy
+@@ -5,7 +5,7 @@ import { GoogToolBox } from '../toolbox/GoogToolBox';
+ import VideoSettings from '../../VideoSettings';
+ import Size from '../../Size';
+ import { ControlMessage } from '../../controlMessage/ControlMessage';
+-import { ClientsStats, DisplayCombinedInfo } from '../../client/StreamReceiver';
++import { ClientsStats, DisplayCombinedInfo, SelfhostStats } from '../../client/StreamReceiver';
+ import { CommandControlMessage } from '../../controlMessage/CommandControlMessage';
+ import Util from '../../Util';
+ import FilePushHandler from '../filePush/FilePushHandler';
+@@ -31,6 +31,9 @@ import { StreamReceiverScrcpy } from './StreamReceiverScrcpy';
+ import { ParamsDeviceTracker } from '../../../types/ParamsDeviceTracker';
+ import { ScrcpyFilePushStream } from '../filePush/ScrcpyFilePushStream';
+ 
++// selfhost-android: one step of the adaptive quality ladder
++type MobileQuality = { bitrate: number; maxFps: number; scale: number };
++
+ type StartParams = {
+     udid: string;
+     playerName?: string;
+@@ -113,12 +116,13 @@ export class StreamClientScrcpy
+     }
+ 
+     private static createVideoSettingsWithBounds(old: VideoSettings, newBounds: Size): VideoSettings {
++        const q = StreamClientScrcpy.mobileQuality; // selfhost-android: phone page picks bitrate/fps itself
+         return new VideoSettings({
+             crop: old.crop,
+-            bitrate: old.bitrate,
++            bitrate: q ? q.bitrate : old.bitrate,
+             bounds: newBounds,
+-            maxFps: old.maxFps,
+-            iFrameInterval: old.iFrameInterval,
++            maxFps: q ? q.maxFps : old.maxFps,
++            iFrameInterval: q ? 2 : old.iFrameInterval,
+             sendFrameMeta: old.sendFrameMeta,
+             lockedVideoOrientation: old.lockedVideoOrientation,
+             displayId: old.displayId,
+@@ -184,10 +188,151 @@ export class StreamClientScrcpy
              this.player.play();
          }
          if (this.player.getState() === STATE.PLAYING) {
@@ -12,9 +81,9 @@ index ba13d4b..eea9733 100644
 +                this.gotKeyframe = true;
 +            }
 +            this.player.pushFrame(frame);
-+        }
-+    };
-+
+         }
+     };
+ 
 +    // selfhost-android: when joining an encoder that is already running (e.g. after ws-scrcpy restarted)
 +    // the device may send only SPS/PPS and no keyframe until the screen changes -> black page.
 +    // If no IDR arrives shortly after start, nudge the requested size to force an encoder restart.
@@ -32,7 +101,7 @@ index ba13d4b..eea9733 100644
 +    private ensureKeyframe = (attempt = 0): void => {
 +        if (attempt > 5 || !this.player) {
 +            return;
-         }
++        }
 +        // done once real content is on screen (for players that don't count frames: once an IDR arrived).
 +        // A client joining a running encoder can get a single all-black keyframe, so "drawn" isn't enough.
 +        const drawn = this.player.getDrawnFrames();
@@ -49,13 +118,117 @@ index ba13d4b..eea9733 100644
 +            setTimeout(() => this.sendNewVideoSetting(current), 1000);
 +        }
 +        setTimeout(() => this.ensureKeyframe(attempt + 1), 3000);
-     };
- 
++    };
++
++    // selfhost-android: adaptive quality for the phone page (mobile data friendly).
++    // Level 0 is the default; the page steps down when the network falls behind and back up when it recovers.
++    // scale = max device-pixel ratio used for the requested stream size (lower = fewer pixels to encode).
++    private static readonly QUALITY_LADDER: MobileQuality[] = [
++        { bitrate: 4000000, maxFps: 30, scale: 2 },
++        { bitrate: 2500000, maxFps: 30, scale: 1.75 },
++        { bitrate: 1500000, maxFps: 24, scale: 1.5 },
++        { bitrate: 800000, maxFps: 20, scale: 1.25 },
++    ];
++    private static readonly QUALITY_KEY = 'selfhost-quality-level';
++    private static mobileQuality?: MobileQuality;
++    private qLevel = 0;
++    private qSamples: { at: number; d: number }[] = [];
++    private qPrevLag = 0;
++    private qHigh = 0;
++    private qHuge = 0;
++    private qGood = 0;
++    private qChangedAt = 0;
++    private qLastUpAt = 0;
++    private qUpWait = 20; // seconds of good network before trying one level up (doubles after a failed try)
++    private qHud?: HTMLElement;
++
++    private initAdaptiveQuality(): void {
++        const saved = parseInt(sessionStorage.getItem(StreamClientScrcpy.QUALITY_KEY) || '0', 10);
++        this.qLevel = Math.max(0, Math.min(StreamClientScrcpy.QUALITY_LADDER.length - 1, saved || 0));
++        StreamClientScrcpy.mobileQuality = StreamClientScrcpy.QUALITY_LADDER[this.qLevel];
++        this.qChangedAt = Date.now();
++        this.streamReceiver.on('selfhostStats', this.onSelfhostStats);
++    }
++
++    private onSelfhostStats = (stats: SelfhostStats): void => {
++        const now = Date.now();
++        const d = now - stats.t; // one-way delay + unknown clock offset
++        this.qSamples.push({ at: now, d });
++        while (this.qSamples.length > 1 && now - this.qSamples[0].at > 30000) {
++            this.qSamples.shift();
++        }
++        const base = Math.min(...this.qSamples.map((x) => x.d));
++        const q = StreamClientScrcpy.mobileQuality || StreamClientScrcpy.QUALITY_LADDER[0];
++        // queueing delay: growth over the recent minimum, or what is still waiting on the server
++        const lag = Math.max(d - base, (stats.b * 8000) / q.bitrate);
++        const draining = lag < this.qPrevLag - 100;
++        this.qPrevLag = lag;
++        this.updateQualityHud(lag);
++        if (now - this.qChangedAt < 2500) {
++            return; // encoder is restarting
++        }
++        const last = StreamClientScrcpy.QUALITY_LADDER.length - 1;
++        // way behind (seconds of video queued): reconnect to drop the backlog, keep the lower level
++        this.qHuge = lag > 5000 ? this.qHuge + 1 : 0;
++        if (this.qHuge >= 3) {
++            console.log(TAG, `stream ${Math.round(lag)} ms behind, reconnecting`);
++            sessionStorage.setItem(StreamClientScrcpy.QUALITY_KEY, String(Math.min(this.qLevel + 1, last)));
++            location.reload();
++            return;
++        }
++        this.qHigh = lag > 350 && !draining ? this.qHigh + 1 : 0;
++        // the further behind, the bigger the step down (seconds of lag: go straight to the bottom)
++        const steps = lag > 3000 ? last : lag > 1200 ? 2 : this.qHigh >= 2 ? 1 : 0;
++        if (steps && this.qLevel < last && !draining) {
++            if (now - this.qLastUpAt < 20000) {
++                this.qUpWait = Math.min(this.qUpWait * 2, 160); // the last step up was too much
++            }
++            this.setQualityLevel(Math.min(this.qLevel + steps, last), lag);
++            return;
++        }
++        this.qGood = lag < 120 ? this.qGood + 1 : 0;
++        if (this.qLevel > 0 && this.qGood >= this.qUpWait) {
++            this.qLastUpAt = now;
++            this.setQualityLevel(this.qLevel - 1, lag);
++        }
++    };
++
++    private setQualityLevel(level: number, lag: number): void {
++        this.qLevel = level;
++        this.qHigh = this.qGood = 0;
++        this.qChangedAt = Date.now();
++        const q = StreamClientScrcpy.QUALITY_LADDER[level];
++        StreamClientScrcpy.mobileQuality = q;
++        sessionStorage.setItem(StreamClientScrcpy.QUALITY_KEY, String(level));
++        console.log(TAG, `quality -> level ${level} (${q.bitrate / 1e6} Mbps, ${q.maxFps} fps), lag ${Math.round(lag)} ms`);
++        const bounds = this.getMaxSize();
++        if (!this.player || !bounds) {
++            return;
++        }
++        const updated = StreamClientScrcpy.createVideoSettingsWithBounds(this.player.getVideoSettings(), bounds);
++        this.player.setVideoSettings(updated, true, false);
++        this.sendNewVideoSetting(updated);
++        this.updateQualityHud(lag);
++    }
++
++    private updateQualityHud(lag: number): void {
++        if (!this.qHud) {
++            return;
++        }
++        const q = StreamClientScrcpy.mobileQuality || StreamClientScrcpy.QUALITY_LADDER[0];
++        const b = this.player?.getVideoSettings().bounds;
++        const size = b ? ` · ${b.width}×${b.height}` : '';
++        this.qHud.textContent = `${(q.bitrate / 1e6).toFixed(1)} Mbps · ${q.maxFps} fps${size} · 延迟 +${Math.round(lag)} ms`;
++    }
++
      public onClientsStats = (stats: ClientsStats): void => {
-@@ -262,6 +302,10 @@ export class StreamClientScrcpy
+         this.deviceName = stats.deviceName;
+         this.clientId = stats.clientId;
+@@ -262,6 +407,11 @@ export class StreamClientScrcpy
          this.streamReceiver.off('clientsStats', this.onClientsStats);
          this.streamReceiver.off('displayInfo', this.onDisplayInfo);
          this.streamReceiver.off('disconnected', this.onDisconnected);
++        this.streamReceiver.off('selfhostStats', this.onSelfhostStats);
 +        if (new URLSearchParams(location.search).has('phone')) {
 +            // selfhost-android: auto-reconnect on the phone page (adb reconnects, MuMu restarts, ws-scrcpy restarts)
 +            setTimeout(() => location.reload(), 5000);
@@ -63,7 +236,7 @@ index ba13d4b..eea9733 100644
  
          this.filePushHandler?.release();
          this.filePushHandler = undefined;
-@@ -340,6 +384,19 @@ export class StreamClientScrcpy
+@@ -340,6 +490,23 @@ export class StreamClientScrcpy
          player.setParent(video);
          player.pause();
  
@@ -78,12 +251,16 @@ index ba13d4b..eea9733 100644
 +                document.documentElement.classList.toggle('mobile-panel-open');
 +            });
 +            deviceView.appendChild(toggle);
++            this.qHud = document.createElement('div');
++            this.qHud.className = 'selfhost-quality';
++            deviceView.appendChild(this.qHud);
++            this.initAdaptiveQuality();
 +            setTimeout(() => this.ensureKeyframe(), 2000);
 +        }
          document.body.appendChild(deviceView);
          if (fitToScreen) {
              const newBounds = this.getMaxSize();
-@@ -379,7 +436,8 @@ export class StreamClientScrcpy
+@@ -379,7 +546,8 @@ export class StreamClientScrcpy
  
      private applyFitToScreenBounds = (): void => {
          this.resizeTimeoutId = undefined;
@@ -93,7 +270,7 @@ index ba13d4b..eea9733 100644
              return;
          }
          const newBounds = this.getMaxSize();
-@@ -428,11 +486,30 @@ export class StreamClientScrcpy
+@@ -428,11 +596,32 @@ export class StreamClientScrcpy
          return this.clientsCount;
      }
  
@@ -115,8 +292,10 @@ index ba13d4b..eea9733 100644
          }
          const body = document.body;
 +        if (document.documentElement.classList.contains('mobile-mode')) {
-+            // selfhost-android: use the whole viewport, in device pixels, so the stream stays sharp on retina
-+            const dpr = Math.min(window.devicePixelRatio || 1, 2);
++            // selfhost-android: use the whole viewport, in device pixels, so the stream stays sharp on retina;
++            // the adaptive quality level caps the pixel ratio (fewer pixels at low bitrates looks better)
++            const q = StreamClientScrcpy.mobileQuality;
++            const dpr = Math.min(window.devicePixelRatio || 1, q ? q.scale : 2);
 +            const w = Math.round(body.clientWidth * dpr) & ~15;
 +            const h = Math.round(body.clientHeight * dpr) & ~15;
 +            return new Size(w, h);
@@ -125,10 +304,10 @@ index ba13d4b..eea9733 100644
          const height = body.clientHeight & ~15;
          return new Size(width, height);
 diff --git a/src/app/index.ts b/src/app/index.ts
-index cbc7a28..223ac09 100644
+index cbc7a28..7c0c169 100644
 --- a/src/app/index.ts
 +++ b/src/app/index.ts
-@@ -4,6 +4,40 @@ import { HostTracker } from './client/HostTracker';
+@@ -4,6 +4,41 @@ import { HostTracker } from './client/HostTracker';
  import { Tool } from './client/Tool';
  
  window.onload = async function (): Promise<void> {
@@ -154,6 +333,7 @@ index cbc7a28..223ac09 100644
 +            ws.searchParams.set('action', 'proxy-adb');
 +            ws.searchParams.set('remote', 'tcp:8886');
 +            ws.searchParams.set('udid', udid);
++            ws.searchParams.set('selfhostStats', '1'); // network feedback for adaptive bitrate
 +            const player = search.get('player') || ('VideoDecoder' in window ? 'webcodecs' : 'broadway');
 +            phoneQuery = new URLSearchParams({
 +                action: 'stream',
@@ -169,7 +349,7 @@ index cbc7a28..223ac09 100644
      const hash = location.hash.replace(/^#!/, '');
      const parsedQuery = new URLSearchParams(hash);
      const action = parsedQuery.get('action');
-@@ -28,6 +62,11 @@ window.onload = async function (): Promise<void> {
+@@ -28,6 +63,11 @@ window.onload = async function (): Promise<void> {
      StreamClientScrcpy.registerPlayer(WebCodecsPlayer);
      /// #endif
  
@@ -300,11 +480,82 @@ index 394398c..d37667a 100644
      <title>WS scrcpy</title>
  </head>
  <body>
+diff --git a/src/server/goog-device/mw/WebsocketProxyOverAdb.ts b/src/server/goog-device/mw/WebsocketProxyOverAdb.ts
+index 4333a31..244b0d6 100644
+--- a/src/server/goog-device/mw/WebsocketProxyOverAdb.ts
++++ b/src/server/goog-device/mw/WebsocketProxyOverAdb.ts
+@@ -43,11 +43,21 @@ export class WebsocketProxyOverAdb extends WebsocketProxy {
+             ws.close(4003, `[${this.TAG}] Invalid value "${path}" for "path" parameter`);
+             return;
+         }
+-        return this.createProxyOverAdb(ws, udid, remote, path);
++        const stats = !!url && url.searchParams.get('selfhostStats') === '1'; // selfhost-android
++        return this.createProxyOverAdb(ws, udid, remote, path, stats);
+     }
+ 
+-    public static createProxyOverAdb(ws: WS, udid: string, remote: string, path?: string | null): WebsocketProxy {
++    public static createProxyOverAdb(
++        ws: WS,
++        udid: string,
++        remote: string,
++        path?: string | null,
++        stats = false,
++    ): WebsocketProxy {
+         const service = new WebsocketProxy(ws);
++        if (stats) {
++            service.enableStats();
++        }
+         AdbUtils.forward(udid, remote)
+             .then((port) => {
+                 return service.init(`ws://127.0.0.1:${port}${path ? path : ''}`);
+diff --git a/src/server/mw/WebsocketProxy.ts b/src/server/mw/WebsocketProxy.ts
+index 578947d..097f188 100644
+--- a/src/server/mw/WebsocketProxy.ts
++++ b/src/server/mw/WebsocketProxy.ts
+@@ -8,6 +8,7 @@ export class WebsocketProxy extends Mw {
+     private remoteSocket?: WS;
+     private released = false;
+     private storage: WS.MessageEvent[] = [];
++    private statsTimer?: ReturnType<typeof setInterval>;
+ 
+     // eslint-disable-next-line @typescript-eslint/no-unused-vars
+     public static processRequest(ws: WS, params: RequestParameters): WebsocketProxy | undefined {
+@@ -65,6 +66,19 @@ export class WebsocketProxy extends Mw {
+         };
+     }
+ 
++    // selfhost-android: once a second, tell the client when this message was sent and how much is still
++    // queued here. The phone page compares send vs. arrival times to see the network falling behind
++    // (one-way delay growth; clock offset cancels out) and lowers the bitrate.
++    public enableStats(): void {
++        this.statsTimer = setInterval(() => {
++            const ws = this.ws as WS;
++            if (ws.readyState !== ws.OPEN) {
++                return;
++            }
++            ws.send(JSON.stringify({ selfhostStats: 1, t: Date.now(), b: ws.bufferedAmount || 0 }));
++        }, 1000);
++    }
++
+     private flush(): void {
+         if (this.remoteSocket) {
+             while (this.storage.length) {
+@@ -93,6 +107,10 @@ export class WebsocketProxy extends Mw {
+             return;
+         }
+         super.release();
++        if (this.statsTimer) {
++            clearInterval(this.statsTimer);
++            this.statsTimer = undefined;
++        }
+         this.released = true;
+         this.flush();
+     }
 diff --git a/src/style/app.css b/src/style/app.css
-index f9808b0..4f6b30f 100644
+index f9808b0..48059c6 100644
 --- a/src/style/app.css
 +++ b/src/style/app.css
-@@ -191,3 +191,82 @@ body.stream {
+@@ -191,3 +191,101 @@ body.stream {
  .control-wrapper > input[type=checkbox]:checked + label > svg {
      fill: var(--svg-checkbox-bg-color);
  }
@@ -386,4 +637,23 @@ index f9808b0..4f6b30f 100644
 +    touch-action: auto;
 +    -webkit-user-select: text;
 +    user-select: text;
++}
++
++/* selfhost-android: current stream quality, shown while the control panel is open */
++html.mobile-mode .selfhost-quality {
++    display: none;
++    position: fixed;
++    z-index: 30;
++    top: calc(env(safe-area-inset-top) + 12px);
++    right: calc(env(safe-area-inset-right) + 48px);
++    padding: 2px 8px;
++    border-radius: 10px;
++    background: rgba(0, 0, 0, 0.55);
++    color: #fff;
++    font: 12px/18px -apple-system, system-ui, sans-serif;
++    white-space: nowrap;
++    pointer-events: none;
++}
++html.mobile-mode.mobile-panel-open .selfhost-quality {
++    display: block;
 +}
