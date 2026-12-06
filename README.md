@@ -1,4 +1,4 @@
-# selfhost-android：Mac 上的自托管“云手机”
+# 云安卓（cloud-android）：Mac 上的自托管“云手机”
 
 在 Mac 上运行 MuMu Pro，iPhone 通过浏览器（Safari / Chrome）远程查看和触控操作。在家和外出时都通过 Tailscale 访问，**不暴露到公网，也不需要在路由器上开端口转发**。
 
