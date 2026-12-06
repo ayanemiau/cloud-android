@@ -22,6 +22,12 @@ command -v brew >/dev/null || { echo "Homebrew is required: https://brew.sh"; ex
 [ -x "$MUMUTOOL" ] || { echo "MuMu Pro not found at $MUMU_APP"; exit 1; }
 echo "ok"
 
+# ---------------------------------------------------------------- repo hooks
+# secret/personal-info guard for anyone committing to this repo (see .githooks/pre-commit)
+if git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  git -C "$ROOT" config core.hooksPath .githooks
+fi
+
 # ---------------------------------------------------------------- dependencies
 brew_dep() { # kind name check-path
   local kind="$1" name="$2" path="$3"

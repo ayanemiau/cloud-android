@@ -1,0 +1,84 @@
+#!/bin/bash
+# Secret / personal-info guard for this repo.
+#   - as a git hook (enabled by ./install.sh via `git config core.hooksPath .githooks`):
+#       scans the lines being added in this commit + the commit's author/committer email
+#   - manually or in CI:   .githooks/pre-commit --all      (scans every tracked file)
+# Bypass a false positive once with `git commit --no-verify` (think twice).
+set -uo pipefail
+
+SELF=".githooks/pre-commit"
+# files whose job is to *describe* these patterns
+SKIP_FILES_RE='^(\.githooks/pre-commit|\.github/workflows/secret-scan\.yml)$'
+
+# Forbidden filenames (never commit these)
+BAD_NAMES_RE='(^|/)(\.env(\..*)?|id_(rsa|ed25519|ecdsa)(\.pub)?|.*\.(pem|key|p12|pfx|keychain|mobileprovision)|logs/.*|state/.*|ws-scrcpy/.*)$'
+
+# Forbidden content (extended regex, case-insensitive where noted)
+PATTERNS=(
+  'BEGIN [A-Z ]*PRIVATE KEY'                       # private keys
+  'gh[pousr]_[A-Za-z0-9]{30,}'                     # GitHub tokens
+  'github_pat_[A-Za-z0-9_]{20,}'                   # GitHub fine-grained tokens
+  'tskey-[a-z]+-[A-Za-z0-9]{6,}'                   # Tailscale auth / API keys
+  'AKIA[0-9A-Z]{16}'                               # AWS access key id
+  'xox[abprs]-[A-Za-z0-9-]{10,}'                   # Slack tokens
+  'sk-(ant-|proj-)?[A-Za-z0-9_-]{20,}'             # Anthropic / OpenAI style keys
+  'AIza[0-9A-Za-z_-]{35}'                          # Google API keys
+  '(password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token)["'"'"' ]*[:=][ ]*["'"'"'][^"'"'"' ]{6,}'  # hard-coded credentials
+  '/Users/[A-Za-z0-9._-]+/'                        # personal macOS home paths
+  '/home/[a-z_][a-z0-9_-]*/'                       # personal Linux home paths
+  '\b[a-z0-9-]+\.[a-z0-9-]+\.ts\.net\b'            # real tailnet hostnames (docs use <mac>.<tailnet>.ts.net)
+  '\b(10\.[0-9]{1,3}|192\.168|172\.(1[6-9]|2[0-9]|3[01]))\.[0-9]{1,3}\.[0-9]{1,3}\b'  # private LAN IPs
+  '\b2[0-9a-f]{3}:[0-9a-f]{1,4}:[0-9a-f]{1,4}:[0-9a-f]{1,4}:[0-9a-f:]+\b'  # global IPv6 addresses
+)
+# Emails: anything except GitHub noreply / example domains / Anthropic co-author trailer
+EMAIL_RE='[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'
+EMAIL_OK_RE='(@users\.noreply\.github\.com|noreply@anthropic\.com|@example\.(com|org|net)|@localhost)$'
+
+fail=0
+report() { printf '\033[31m✘ %s\033[0m\n' "$*" >&2; fail=1; }
+
+scan_text() { # $1=label, stdin=text with "file:line:content" lines
+  local label="$1" text p
+  text="$(cat)"
+  [ -n "$text" ] || return 0
+  for p in "${PATTERNS[@]}"; do
+    hits="$(printf '%s\n' "$text" | grep -E -i -- "$p" || true)"
+    [ -n "$hits" ] && { report "$label: matches /$p/"; printf '%s\n' "$hits" | head -5 | sed 's/^/    /' >&2; }
+  done
+  hits="$(printf '%s\n' "$text" | grep -E -o -- "$EMAIL_RE" | grep -v -E -i -- "$EMAIL_OK_RE" | sort -u || true)"
+  [ -n "$hits" ] && { report "$label: personal email address(es):"; printf '%s\n' "$hits" | sed 's/^/    /' >&2; }
+}
+
+if [ "${1:-}" = "--all" ]; then
+  # ---- whole-tree scan (CI / manual) ----
+  while IFS= read -r f; do
+    [[ "$f" =~ $SKIP_FILES_RE ]] && continue
+    [[ "$f" =~ $BAD_NAMES_RE ]] && report "forbidden file tracked: $f"
+    [ -f "$f" ] || continue
+    grep -n -I -H '' -- "$f" 2>/dev/null | scan_text "$f"
+  done < <(git ls-files)
+else
+  # ---- pre-commit: staged changes only ----
+  while IFS= read -r f; do
+    [[ "$f" =~ $BAD_NAMES_RE ]] && report "refusing to commit forbidden file: $f"
+  done < <(git diff --cached --name-only --diff-filter=ACMR)
+  while IFS= read -r f; do
+    [[ "$f" =~ $SKIP_FILES_RE ]] && continue
+    git diff --cached -U0 --no-color -- "$f" | grep -E '^\+[^+]' | sed "s#^+#$f: #" | scan_text "$f"
+  done < <(git diff --cached --name-only --diff-filter=ACMR)
+  # commit identity
+  for ident in "$(git var GIT_AUTHOR_IDENT)" "$(git var GIT_COMMITTER_IDENT)"; do
+    email="$(printf '%s' "$ident" | sed -n 's/.*<\(.*\)>.*/\1/p')"
+    if ! printf '%s' "$email" | grep -q -E -i -- "$EMAIL_OK_RE"; then
+      report "commit identity uses a personal email <$email>. Use your GitHub noreply address:"
+      echo "    git config user.email '<id>+<username>@users.noreply.github.com'   (github.com/settings/emails)" >&2
+    fi
+  done
+fi
+
+if [ "$fail" = 1 ]; then
+  echo "secret-scan: blocked. Remove the data above (or, for a reviewed false positive: git commit --no-verify)." >&2
+  exit 1
+fi
+[ "${1:-}" = "--all" ] && echo "secret-scan: clean ($(git ls-files | wc -l | tr -d ' ') files)"
+exit 0

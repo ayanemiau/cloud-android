@@ -135,6 +135,14 @@ Tailscale（第一次）：
 - 能访问网页的人就能控制模拟器（还包括 adb shell 和文件管理功能），所以不要把 Mac 分享给你 tailnet 里不信任的人。
 - 脚本里没有任何密码或 token。
 
+## 贡献代码 / 防泄露
+
+仓库里有两层检查，防止把密钥或个人信息提交上来：
+- **本地 pre-commit 钩子**（`.githooks/pre-commit`，`./install.sh` 会自动启用；也可以手动启用：`git config core.hooksPath .githooks`）：提交前检查新增内容里有没有 token/私钥/Tailscale key/硬编码密码、个人路径（`/Users/<名字>/`）、真实的 `*.ts.net` 主机名、局域网 IP、个人邮箱，以及 `.env`、`*.pem`、`logs/`、`state/` 这类文件。另外，提交身份的邮箱必须是 GitHub noreply 地址（在 github.com/settings/emails 里能查到）。
+- **GitHub Actions**（`.github/workflows/secret-scan.yml`）：每次 push 或 PR 都会用同一套规则扫描整个仓库，检查全部历史里的提交邮箱，再用 gitleaks 扫一遍全部历史。
+- 手动扫描：`.githooks/pre-commit --all`
+- 文档里请一律使用占位符，比如 `<mac>.<tailnet>.ts.net`、`127.0.0.1`。
+
 ## 卸载
 
 ```bash
